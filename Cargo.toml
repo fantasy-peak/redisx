@@ -1,0 +1,16 @@
+[package]
+name = "redisx"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[build-dependencies]
+cbindgen = "0.29.4"
+
+[dependencies]
+redis = { version = "1.5.0", features = ["tokio-comp", "aio", "connection-manager", "cluster", "cluster-async"] }
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+futures-lite = "2.6.1"
+futures = "0.3"
