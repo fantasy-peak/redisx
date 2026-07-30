@@ -729,7 +729,7 @@ public:
     }
 };
 
-using AsyncCb = std::function<void(AsyncResult)>;
+using AsyncCb = std::function<void(std::shared_ptr<AsyncResult>)>;
 
 // ============================================================
 // RedisxResultWrapper: RAII wrapper for C FFI RedisxResult*
@@ -887,23 +887,22 @@ struct PipelineCtx {
 
 inline void pipeline_trampoline(void* user_ctx, RedisxResult* result,
                                 uint8_t* error, size_t error_len) {
-    auto* ctx = static_cast<PipelineCtx*>(user_ctx);
+    std::unique_ptr<PipelineCtx> ctx(static_cast<PipelineCtx*>(user_ctx));
     ctx->cb(result, error, error_len);
-    delete ctx;
+    return;
 }
 
 inline void async_trampoline(void* user_ctx, RedisxResult* result,
                              uint8_t* error, size_t error_len) {
-    auto* ctx = static_cast<AsyncCtx*>(user_ctx);
-    AsyncResult ar;
+    std::unique_ptr<AsyncCtx> ctx(static_cast<AsyncCtx*>(user_ctx));
+    auto ar = std::make_shared<AsyncResult>();
 
     if (!result) {
-        ar.error = (error && error_len > 0)
+        ar->error = (error && error_len > 0)
             ? std::string(reinterpret_cast<const char*>(error), error_len)
             : "unknown error";
         if (error && error_len > 0) redisx_free(error, error_len);
         ctx->cb(std::move(ar));
-        delete ctx;
         return;
     }
 
@@ -912,11 +911,11 @@ inline void async_trampoline(void* user_ctx, RedisxResult* result,
     storage->handles.push_back(std::make_unique<RedisxResultWrapper>(result));
     auto& br = *storage->handles[0];
     if (br.size() > 0)
-        ar.value = extract_value(br, 0, *storage);
-    ar.storage_ = storage;
+        ar->value = extract_value(br, 0, *storage);
+    ar->storage_ = storage;
 
     ctx->cb(std::move(ar));
-    delete ctx;
+    return;
 }
 
 inline void* make_ctx(AsyncCb cb) {
@@ -2083,7 +2082,7 @@ public:
                     reinterpret_cast<const uint8_t*>(cmd.data()), cmd.size(),
                     ptrs_buf.data(), lens_buf.data(), n, timeout_ms,
                     detail::async_trampoline, ctx)) {
-                static_cast<detail::AsyncCtx*>(ctx)->cb(AsyncResult{"submit failed", {}});
+                static_cast<detail::AsyncCtx*>(ctx)->cb(std::make_shared<AsyncResult>(AsyncResult{"submit failed", {}}));
                 delete static_cast<detail::AsyncCtx*>(ctx);
             }
         } else {
@@ -2101,7 +2100,7 @@ public:
                     reinterpret_cast<const uint8_t*>(cmd.data()), cmd.size(),
                     ptrs.data(), lens.data(), n, timeout_ms,
                     detail::async_trampoline, ctx)) {
-                static_cast<detail::AsyncCtx*>(ctx)->cb(AsyncResult{"submit failed", {}});
+                static_cast<detail::AsyncCtx*>(ctx)->cb(std::make_shared<AsyncResult>(AsyncResult{"submit failed", {}}));
                 delete static_cast<detail::AsyncCtx*>(ctx);
             }
         }
@@ -2128,7 +2127,7 @@ public:
                 reinterpret_cast<const uint8_t*>(cmd.data()), cmd.size(),
                 ptrs.data(), lens.data(), n, timeout_ms,
                 detail::async_trampoline, ctx)) {
-            static_cast<detail::AsyncCtx*>(ctx)->cb(AsyncResult{"submit failed", {}});
+            static_cast<detail::AsyncCtx*>(ctx)->cb(std::make_shared<AsyncResult>(AsyncResult{"submit failed", {}}));
             delete static_cast<detail::AsyncCtx*>(ctx);
         }
     }
@@ -2377,7 +2376,7 @@ public:
         }
     };
 
-    using PipelineResultCb = std::function<void(PipelineResult)>;
+    using PipelineResultCb = std::function<void(std::shared_ptr<PipelineResult>)>;
 
     /// Execute pipeline asynchronously.
     /// timeout_ms: per-pipeline timeout in milliseconds (0 = no timeout).
@@ -2389,7 +2388,7 @@ public:
                         ? std::string(reinterpret_cast<const char*>(error), error_len)
                         : "unknown error";
                     if (error && error_len > 0) redisx_free(error, error_len);
-                    shared_cb(PipelineResult{std::move(msg), {}});
+                    shared_cb(std::make_shared<PipelineResult>(PipelineResult{std::move(msg), {}}));
                     return;
                 }
                 // Storage holds all FFI handles keeping borrowed memory alive
@@ -2400,7 +2399,7 @@ public:
                 values.reserve(br.size());
                 for (size_t i = 0; i < br.size(); ++i)
                     values.push_back(detail::extract_value(br, i, *storage));
-                shared_cb(PipelineResult{{}, std::move(values), storage});
+                shared_cb(std::make_shared<PipelineResult>(PipelineResult{{}, std::move(values), storage}));
             }
         };
 
@@ -2575,7 +2574,7 @@ public:
         }
     };
 
-    using TransactionResultCb = std::function<void(TransactionResult)>;
+    using TransactionResultCb = std::function<void(std::shared_ptr<TransactionResult>)>;
 
     /// Execute a transaction (MULTI/EXEC) asynchronously.
     /// The pipeline sends: MULTI, cmd1, cmd2, ..., EXEC
@@ -2588,7 +2587,7 @@ public:
                         ? std::string(reinterpret_cast<const char*>(error), error_len)
                         : "unknown error";
                     if (error && error_len > 0) redisx_free(error, error_len);
-                    shared_cb(TransactionResult{std::move(msg), {}});
+                    shared_cb(std::make_shared<TransactionResult>(TransactionResult{std::move(msg), {}}));
                     return;
                 }
                 auto storage = std::make_shared<detail::ResultStorage>();
@@ -2599,7 +2598,7 @@ public:
                 // EXEC result is the last element and should be an array.
                 size_t total = br.size();
                 if (total == 0) {
-                    shared_cb(TransactionResult{"empty transaction response", {}});
+                    shared_cb(std::make_shared<TransactionResult>(TransactionResult{"empty transaction response", {}}));
                     return;
                 }
 
@@ -2609,20 +2608,20 @@ public:
 
                 if (exec_val.is_nil()) {
                     // EXEC returns nil when WATCH detects a conflict (transaction aborted)
-                    shared_cb(TransactionResult{{}, {}, storage});
+                    shared_cb(std::make_shared<TransactionResult>(TransactionResult{{}, {}, storage}));
                     return;
                 }
 
                 if (exec_val.is_error()) {
-                    shared_cb(TransactionResult{std::string(exec_val.as_error().msg), {}, storage});
+                    shared_cb(std::make_shared<TransactionResult>(TransactionResult{std::string(exec_val.as_error().msg), {}, storage}));
                     return;
                 }
 
                 if (exec_val.is_array()) {
-                    shared_cb(TransactionResult{{}, std::move(exec_val).take_array(), storage});
+                    shared_cb(std::make_shared<TransactionResult>(TransactionResult{{}, std::move(exec_val).take_array(), storage}));
                 } else {
                     // Unexpected: EXEC didn't return an array
-                    shared_cb(TransactionResult{"unexpected EXEC response type", {}});
+                    shared_cb(std::make_shared<TransactionResult>(TransactionResult{"unexpected EXEC response type", {}}));
                 }
             }
         };
@@ -2677,7 +2676,7 @@ public:
                         ? std::string(reinterpret_cast<const char*>(error), error_len)
                         : "unknown error";
                     if (error && error_len > 0) redisx_free(error, error_len);
-                    shared_cb(TransactionResult{std::move(msg), {}});
+                    shared_cb(std::make_shared<TransactionResult>(TransactionResult{std::move(msg), {}}));
                     return;
                 }
                 auto storage = std::make_shared<detail::ResultStorage>();
@@ -2687,7 +2686,7 @@ public:
                 // Pipeline results: [WATCH_OK, MULTI_OK, QUEUED1, ..., EXEC_RESULT]
                 size_t total = br.size();
                 if (total == 0) {
-                    shared_cb(TransactionResult{"empty transaction response", {}});
+                    shared_cb(std::make_shared<TransactionResult>(TransactionResult{"empty transaction response", {}}));
                     return;
                 }
 
@@ -2695,17 +2694,17 @@ public:
                 RedisValue exec_val = detail::extract_value(br, exec_idx, *storage);
 
                 if (exec_val.is_nil()) {
-                    shared_cb(TransactionResult{{}, {}, storage});
+                    shared_cb(std::make_shared<TransactionResult>(TransactionResult{{}, {}, storage}));
                     return;
                 }
                 if (exec_val.is_error()) {
-                    shared_cb(TransactionResult{std::string(exec_val.as_error().msg), {}, storage});
+                    shared_cb(std::make_shared<TransactionResult>(TransactionResult{std::string(exec_val.as_error().msg), {}, storage}));
                     return;
                 }
                 if (exec_val.is_array()) {
-                    shared_cb(TransactionResult{{}, std::move(exec_val).take_array(), storage});
+                    shared_cb(std::make_shared<TransactionResult>(TransactionResult{{}, std::move(exec_val).take_array(), storage}));
                 } else {
-                    shared_cb(TransactionResult{"unexpected EXEC response type", {}});
+                    shared_cb(std::make_shared<TransactionResult>(TransactionResult{"unexpected EXEC response type", {}}));
                 }
             }
         };

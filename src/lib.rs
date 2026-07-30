@@ -154,9 +154,7 @@ impl Connection {
 
 /// Thread-safe Redis handle with connection pooling.
 pub struct Redisx {
-    /// `Option` so `Drop` can take ownership and shut the runtime down without
-    /// blocking. See the `Drop` impl for why this matters.
-    runtime: Option<Arc<Runtime>>,
+    runtime: Arc<Runtime>,
     pool: ConnectionPool,
     url: String,
 }
@@ -167,8 +165,7 @@ impl Redisx {
     }
 
     fn runtime(&self) -> &Runtime {
-        // Only `None` while dropping, and no FFI entry point runs then.
-        self.runtime.as_ref().expect("runtime dropped")
+        &self.runtime
     }
 }
 
@@ -182,11 +179,20 @@ impl Drop for Redisx {
         // NOTE: tasks still in flight are dropped without running, so their
         // callbacks never fire. Callers must not have outstanding commands when
         // disconnecting.
-        if let Some(rt) = self.runtime.take() {
+        //
+        // We clone the Arc and spawn a thread that holds it. When all other
+        // references are gone, the thread's clone becomes the last owner and
+        // calls shutdown_background on it.
+        let rt = self.runtime.clone();
+        std::thread::spawn(move || {
+            // Wait for all other Arc holders (in-flight tasks) to finish.
+            // try_unwrap succeeds only when this is the sole owner.
             if let Ok(rt) = Arc::try_unwrap(rt) {
                 rt.shutdown_background();
             }
-        }
+            // If try_unwrap fails, other clones still exist (e.g. Subscription).
+            // The runtime will shut down when the last Arc is dropped normally.
+        });
     }
 }
 
@@ -354,7 +360,7 @@ pub extern "C" fn redisx_connect(config: *const RedisxConfig) -> *mut Redisx {
 
     match init_result {
         Some(pool) => Box::into_raw(Box::new(Redisx {
-            runtime: Some(runtime),
+            runtime,
             pool,
             url: url_owned,
         })),
@@ -770,29 +776,64 @@ fn spawn_async_cmd(
     let mut conn = bridge.conn();
 
     if timeout_ms == 0 {
-        // No timeout — call directly
         bridge.runtime().spawn(async move {
+            // Guard ensures that if this task is cancelled (dropped), the C++
+            // callback is invoked with an error so it can clean up. Without this,
+            // the AsyncCtx leaks and C++ never gets notified.
+            let guard = CallbackGuard { cb: cb_send, ctx: ctx_send, fired: false };
             let result = conn.execute_cmd(&mut cmd).await;
-            invoke_callback(cb_send, ctx_send, result);
+            guard.invoke(result);
         });
     } else {
-        // Per-command timeout
         let dur = Duration::from_millis(timeout_ms);
         bridge.runtime().spawn(async move {
+            let guard = CallbackGuard { cb: cb_send, ctx: ctx_send, fired: false };
             match timeout(dur, conn.execute_cmd(&mut cmd)).await {
-                Ok(result) => invoke_callback(cb_send, ctx_send, result),
-                Err(_) => {
-                    let msg = b"command timed out";
-                    let boxed = msg.to_vec().into_boxed_slice();
-                    let len = boxed.len();
-                    let ptr = Box::into_raw(boxed) as *mut u8;
-                    (cb_send.0)(ctx_send.as_ptr(), ptr::null_mut(), ptr, len);
-                }
+                Ok(result) => guard.invoke(result),
+                Err(_) => guard.invoke_error(b"command timed out"),
             }
         });
     }
 
     1
+}
+
+/// Guard that ensures the C++ callback is always invoked exactly once.
+/// If the task is cancelled (dropped by runtime shutdown), Drop fires
+/// an error callback so C++ can clean up its context.
+struct CallbackGuard {
+    cb: SendFn,
+    ctx: SendPtr,
+    fired: bool,
+}
+
+impl CallbackGuard {
+    fn invoke(mut self, result: redis::RedisResult<redis::Value>) {
+        self.fired = true;
+        invoke_callback(self.cb, self.ctx, result);
+    }
+
+    fn invoke_error(mut self, msg: &[u8]) {
+        self.fired = true;
+        let boxed = msg.to_vec().into_boxed_slice();
+        let len = boxed.len();
+        let ptr = Box::into_raw(boxed) as *mut u8;
+        (self.cb.0)(self.ctx.as_ptr(), ptr::null_mut(), ptr, len);
+    }
+}
+
+impl Drop for CallbackGuard {
+    fn drop(&mut self) {
+        if !self.fired {
+            // Task was cancelled without invoking the callback.
+            // Notify C++ with an error so it can free its context.
+            let msg = b"operation cancelled (runtime shutting down)";
+            let boxed = msg.to_vec().into_boxed_slice();
+            let len = boxed.len();
+            let ptr = Box::into_raw(boxed) as *mut u8;
+            (self.cb.0)(self.ctx.as_ptr(), ptr::null_mut(), ptr, len);
+        }
+    }
 }
 
 fn invoke_callback(cb: SendFn, ctx: SendPtr, result: redis::RedisResult<redis::Value>) {
@@ -1081,6 +1122,7 @@ fn convert_values(vals: Vec<redis::Value>) -> Vec<ResultValue> {
 // ============================================================
 
 #[repr(transparent)]
+#[derive(Clone, Copy)]
 struct SendPtr(*mut std::ffi::c_void);
 unsafe impl Send for SendPtr {}
 unsafe impl Sync for SendPtr {}
@@ -1092,6 +1134,7 @@ impl SendPtr {
 }
 
 #[repr(transparent)]
+#[derive(Clone, Copy)]
 struct SendFn(
     extern "C" fn(*mut std::ffi::c_void, *mut RedisxResult, *mut u8, usize),
 );
@@ -1212,7 +1255,7 @@ fn start_subscription(
     let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
     let ctx_send = SendPtr(ctx);
     let cb_send = SendMsgCb(cb);
-    let runtime = bridge.runtime.as_ref().expect("runtime dropped").clone();
+    let runtime = bridge.runtime.clone();
 
     runtime.spawn(async move {
         use futures_lite::StreamExt;

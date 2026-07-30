@@ -31,24 +31,30 @@ TEST_F(RedisxTest, AsTuple_SetGet) {
     run_coro([&]() -> asio::awaitable<void> {
         auto ex = co_await asio::this_coro::executor;
 
-        auto [ec1, ar1] = co_await redisx::async_redis(ex, [&](AsyncCb cb) {
+
+        auto res1 = co_await redisx::async_redis(ex, [&](AsyncCb cb) {
             redis().set("test:asio:astuple:k1", "v1", std::move(cb));
         }, asio::as_tuple(asio::use_awaitable));
+        
+        auto ec1 = std::get<0>(res1);
+        auto ar1 = std::get<1>(res1);
         EXPECT_FALSE(ec1);
-        EXPECT_EQ(ar1.try_get<std::string>(), "OK");
+        EXPECT_EQ(ar1->try_get<std::string>(), "OK");
 
-        auto [ec2, ar2] = co_await redisx::async_redis(ex, [&](AsyncCb cb) {
+        auto res2 = co_await redisx::async_redis(ex, [&](AsyncCb cb) {
             redis().get("test:asio:astuple:k1", std::move(cb));
         }, asio::as_tuple(asio::use_awaitable));
+        auto ec2 = std::get<0>(res2);
+        auto ar2 = std::get<1>(res2);
         EXPECT_FALSE(ec2);
-        EXPECT_EQ(ar2.try_get<std::string>(), "v1");
+        EXPECT_EQ(ar2->try_get<std::string>(), "v1");
     });
 }
 
 TEST_F(RedisxTest, AsTuple_ServerError_EcClean) {
     // Redis server error 不污染 ec
-    std::promise<AsyncResult> ps;
-    redis().set("test:asio:astuple:str", "string_val", [&](AsyncResult ar) { ps.set_value(std::move(ar)); });
+    std::promise<std::shared_ptr<AsyncResult>> ps;
+    redis().set("test:asio:astuple:str", "string_val", [&](std::shared_ptr<AsyncResult> ar) { ps.set_value(std::move(ar)); });
     ps.get_future().get();
 
     run_coro([&]() -> asio::awaitable<void> {
@@ -59,8 +65,8 @@ TEST_F(RedisxTest, AsTuple_ServerError_EcClean) {
         }, asio::as_tuple(asio::use_awaitable));
 
         EXPECT_FALSE(ec);
-        EXPECT_TRUE(ar.is_server_error());
-        EXPECT_FALSE(ar.has_error());
+        EXPECT_TRUE(ar->is_server_error());
+        EXPECT_FALSE(ar->has_error());
     });
 }
 
@@ -71,17 +77,17 @@ TEST_F(RedisxTest, AsTuple_Sequential) {
         for (int i = 0; i < 5; ++i) {
             auto key = fmt::format("test:asio:astuple:seq:{}", i);
             auto val = fmt::format("v{}", i);
-
-            auto [ec1, ar1] = co_await redisx::async_redis(ex, [&](AsyncCb cb) {
-                redis().set(key, val, std::move(cb));
-            }, asio::as_tuple(asio::use_awaitable));
-            EXPECT_FALSE(ec1);
-
+            {
+                auto [ec1, ar1] = co_await redisx::async_redis(ex, [&](AsyncCb cb) {
+                    redis().set(key, val, std::move(cb));
+                }, asio::as_tuple(asio::use_awaitable));
+                EXPECT_FALSE(ec1);
+            }
             auto [ec2, ar2] = co_await redisx::async_redis(ex, [&](AsyncCb cb) {
                 redis().get(key, std::move(cb));
             }, asio::as_tuple(asio::use_awaitable));
             EXPECT_FALSE(ec2);
-            EXPECT_EQ(ar2.try_get<std::string>(), val);
+            EXPECT_EQ(ar2->try_get<std::string>(), val);
         }
     });
 }
@@ -104,7 +110,7 @@ TEST_F(RedisxTest, AsTuple_Cancel_Or_Timer) {
         EXPECT_EQ(result.index(), 0u);
         auto& [ec, ar] = std::get<0>(result);
         EXPECT_FALSE(ec);
-        EXPECT_EQ(ar.try_get<std::string>(), "OK");
+        EXPECT_EQ(ar->try_get<std::string>(), "OK");
     });
 }
 
@@ -115,19 +121,19 @@ TEST_F(RedisxTest, Default_SetGet) {
         auto ar1 = co_await redisx::async_redis(ex, [&](AsyncCb cb) {
             redis().set("test:asio:default:k1", "hello", std::move(cb));
         });
-        EXPECT_EQ(ar1.try_get<std::string>(), "OK");
+        EXPECT_EQ(ar1->try_get<std::string>(), "OK");
 
         auto ar2 = co_await redisx::async_redis(ex, [&](AsyncCb cb) {
             redis().get("test:asio:default:k1", std::move(cb));
         });
-        EXPECT_EQ(ar2.try_get<std::string>(), "hello");
+        EXPECT_EQ(ar2->try_get<std::string>(), "hello");
     });
 }
 
 TEST_F(RedisxTest, Default_ServerError_NoThrow) {
     // Redis server error 不会让默认 token 抛异常 (ec == 0)
-    std::promise<AsyncResult> ps;
-    redis().set("test:asio:default:str", "string_val", [&](AsyncResult ar) { ps.set_value(std::move(ar)); });
+    std::promise<std::shared_ptr<AsyncResult>> ps;
+    redis().set("test:asio:default:str", "string_val", [&](std::shared_ptr<AsyncResult> ar) { ps.set_value(std::move(ar)); });
     ps.get_future().get();
 
     run_coro([&]() -> asio::awaitable<void> {
@@ -136,8 +142,8 @@ TEST_F(RedisxTest, Default_ServerError_NoThrow) {
         auto ar = co_await redisx::async_redis(ex, [&](AsyncCb cb) {
             redis().lpush("test:asio:default:str", "oops", std::move(cb));
         });
-        EXPECT_TRUE(ar.is_server_error());
-        EXPECT_FALSE(ar.has_error());
+        EXPECT_TRUE(ar->is_server_error());
+        EXPECT_FALSE(ar->has_error());
     });
 }
 
@@ -152,14 +158,14 @@ TEST_F(RedisxTest, Deferred_SetGet) {
 
         // 此时命令还未发起, co_await 时才真正执行
         auto ar1 = co_await std::move(op1);
-        EXPECT_EQ(ar1.try_get<std::string>(), "OK");
+        EXPECT_EQ(ar1->try_get<std::string>(), "OK");
 
         auto op2 = redisx::async_redis(ex, [&](AsyncCb cb) {
             redis().get("test:asio:deferred:k1", std::move(cb));
         }, asio::deferred);
 
         auto ar2 = co_await std::move(op2);
-        EXPECT_EQ(ar2.try_get<std::string>(), "dval");
+        EXPECT_EQ(ar2->try_get<std::string>(), "dval");
     });
 }
 
@@ -212,14 +218,14 @@ TEST_F(RedisxTest, DefaultToken_Normal_NoThrow) {
         auto ar_set = co_await redisx::async_redis(ex, [&](AsyncCb cb) {
             redis().set("test:asio:throw:str", "val", std::move(cb));
         });
-        EXPECT_EQ(ar_set.try_get<std::string>(), "OK");
+        EXPECT_EQ(ar_set->try_get<std::string>(), "OK");
 
         // LPUSH 对 string key → server error, 但不抛异常
         auto ar_err = co_await redisx::async_redis(ex, [&](AsyncCb cb) {
             redis().lpush("test:asio:throw:str", "oops", std::move(cb));
         });
-        EXPECT_TRUE(ar_err.is_server_error());
-        EXPECT_FALSE(ar_err.has_error());
+        EXPECT_TRUE(ar_err->is_server_error());
+        EXPECT_FALSE(ar_err->has_error());
     });
 }
 
@@ -235,12 +241,12 @@ TEST_F(RedisxTest, DefaultToken_Sequential_NoThrow) {
             auto ar1 = co_await redisx::async_redis(ex, [&](AsyncCb cb) {
                 redis().set(key, val, std::move(cb));
             });
-            EXPECT_EQ(ar1.try_get<std::string>(), "OK");
+            EXPECT_EQ(ar1->try_get<std::string>(), "OK");
 
             auto ar2 = co_await redisx::async_redis(ex, [&](AsyncCb cb) {
                 redis().get(key, std::move(cb));
             });
-            EXPECT_EQ(ar2.try_get<std::string>(), val);
+            EXPECT_EQ(ar2->try_get<std::string>(), val);
         }
     });
 }

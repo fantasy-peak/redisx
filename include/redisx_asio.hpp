@@ -65,14 +65,14 @@ struct Initiation {
 
         auto shared_handler = std::make_shared<std::decay_t<Handler>>(std::forward<Handler>(handler));
 
-        op([ex = this->ex, cancelled, shared_handler](AsyncResult ar) mutable {
+        op([ex = this->ex, cancelled, shared_handler](std::shared_ptr<AsyncResult> ar) mutable {
             boost::asio::post(ex,
                 [cancelled, shared_handler, ar = std::move(ar)]() mutable {
                 if (cancelled->load(std::memory_order_acquire)) {
                         std::move(*shared_handler)(
                             boost::system::error_code(
                                 boost::asio::error::operation_aborted),
-                            AsyncResult{});
+                            std::make_shared<AsyncResult>());
                     } else {
                         std::move(*shared_handler)(
                             boost::system::error_code{},
@@ -89,7 +89,7 @@ struct Initiation {
 template <typename Executor, typename Op, typename CompletionToken>
 auto async_redis(const Executor& ex, Op op, CompletionToken&& token) {
     return boost::asio::async_initiate<
-        CompletionToken, void(boost::system::error_code, AsyncResult)>(
+        CompletionToken, void(boost::system::error_code, std::shared_ptr<AsyncResult>)>(
         detail_asio::Initiation<Executor, Op>{ex, std::move(op)},
         token);
 }
@@ -99,7 +99,7 @@ template <typename Executor, typename Op>
 auto async_redis(const Executor& ex, Op op) {
     auto token = boost::asio::use_awaitable;
     return boost::asio::async_initiate<
-        decltype(token), void(boost::system::error_code, AsyncResult)>(
+        decltype(token), void(boost::system::error_code, std::shared_ptr<AsyncResult>)>(
         detail_asio::Initiation<Executor, Op>{ex, std::move(op)},
         token);
 }
